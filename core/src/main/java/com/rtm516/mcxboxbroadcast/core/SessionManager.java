@@ -357,6 +357,10 @@ public class SessionManager extends SessionManagerCore {
      * @throws SessionUpdateException If the update failed
      */
     public void updateSession(SessionInfo sessionInfo) throws SessionUpdateException {
+        if (initialized && sessionInfo.getHostName().isEmpty()) {
+            sessionInfo = sessionInfo.copy();
+            sessionInfo.setHostName(getGamertag());
+        }
         this.sessionInfo.updateSessionInfo(sessionInfo);
         updateSession();
     }

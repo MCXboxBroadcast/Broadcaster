@@ -60,11 +60,6 @@ public class StandaloneMain {
         sessionInfo.setIp(ip.equals("auto") ? "127.0.0.1" : ip);
         sessionInfo.setPort(port.equals("auto") ? 19132 : Integer.parseInt(port));
 
-        // Fallback to the gamertag if the host name is empty
-        if (sessionInfo.getHostName().isEmpty()) {
-            sessionInfo.setHostName(sessionManager.getGamertag());
-        }
-
         // Sync the session info from the server if needed
         updateSessionInfo(sessionInfo);
 
@@ -131,11 +126,6 @@ public class StandaloneMain {
                 if (pong.gameType() >= 0 && pong.gameType() < gameModes.length) {
                     sessionInfo.setGameMode(gameModes[pong.gameType()]);
                 }
-
-                // Fallback to the gamertag if the host name is empty
-                if (sessionInfo.getHostName().isEmpty()) {
-                    sessionInfo.setHostName(sessionManager.getGamertag());
-                }
             } catch (InterruptedException | ExecutionException e) {
                 if (config.session().configFallback()) {
                     sessionManager.logger().error("Failed to ping server, falling back to config values", e);
@@ -145,11 +135,6 @@ public class StandaloneMain {
                     sessionInfo.setPlayers(config.session().sessionInfo().players());
                     sessionInfo.setMaxPlayers(config.session().sessionInfo().maxPlayers());
                     sessionInfo.setGameMode(config.session().sessionInfo().gameMode());
-
-                    // Fallback to the gamertag if the host name is empty
-                    if (sessionInfo.getHostName().isEmpty()) {
-                        sessionInfo.setHostName(sessionManager.getGamertag());
-                    }
                 } else {
                     sessionManager.logger().error("Failed to ping server", e);
                 }

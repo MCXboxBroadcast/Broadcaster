@@ -27,8 +27,8 @@ public class ExpandedSessionInfo extends SessionInfo {
         this.deviceId = UUID.randomUUID().toString();
         this.pmsgId = null;
 
-        setHostName(sessionInfo.getHostName().isEmpty() ? "MCXboxBroadcast" : sessionInfo.getHostName());
-        setWorldName(sessionInfo.getWorldName().isEmpty() ? getHostName() : sessionInfo.getWorldName());
+        setHostName(sessionInfo.getHostName());
+        setWorldName(sessionInfo.getWorldName());
         setPlayers(sessionInfo.getPlayers());
         setMaxPlayers(sessionInfo.getMaxPlayers());
         setIp(sessionInfo.getIp());
