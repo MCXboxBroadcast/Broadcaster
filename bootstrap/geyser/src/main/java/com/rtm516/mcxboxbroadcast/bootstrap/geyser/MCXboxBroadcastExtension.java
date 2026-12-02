@@ -194,7 +194,10 @@ public class MCXboxBroadcastExtension implements Extension {
 
     @Subscribe
     public void onShutdown(GeyserShutdownEvent event) {
-        sessionManager.shutdown();
+        SessionManager manager = sessionManager;
+        if (manager != null) {
+            manager.shutdown();
+        }
     }
 
     @Subscribe

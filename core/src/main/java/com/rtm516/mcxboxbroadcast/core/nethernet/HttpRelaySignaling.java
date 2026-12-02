@@ -200,9 +200,15 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
 
     @Override
     public void close() {
-        pendingOffers.values().forEach(PendingOffer::cancel);
-        pendingOffers.clear();
-        super.close();
+        try {
+            // Do not resolve PendingOffer during shutdown if no offers were received.
+            for (PendingOffer offer : pendingOffers.values()) {
+                offer.cancel();
+            }
+            pendingOffers.clear();
+        } finally {
+            super.close();
+        }
     }
 
     private String targetString() {
@@ -241,7 +247,10 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
 
         private void cancel() {
             maxTimer.cancel(false);
-            quietTimer.cancel(false);
+            ScheduledFuture<?> timer = quietTimer;
+            if (timer != null) {
+                timer.cancel(false);
+            }
         }
 
         /**
