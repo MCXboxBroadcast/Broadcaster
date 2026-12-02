@@ -517,27 +517,30 @@ public class SessionManager extends SessionManagerCore {
      * Stop the current session and close the websocket
      */
     public void shutdown() {
-        // Shutdown all sub-sessions
-        for (SubSessionManager subSessionManager : subSessionManagers.values()) {
-            subSessionManager.shutdown();
-        }
+        try {
+            super.shutdown();
 
-        // Shutdown self
-        super.shutdown();
-        scheduledThreadPool.shutdownNow();
-
-        // Cancel pending logins, clearing them first so cancelling isn't logged as a failure
-        Map<String, PendingLogin> pendingLogins = new HashMap<>(pendingSubSessions);
-        pendingSubSessions.clear();
-        loginExecutor.shutdownNow();
-
-        // New sub-sessions that didn't finish logging in were never saved, so remove their cache
-        pendingLogins.forEach((id, pendingLogin) -> {
-            if (pendingLogin.isNew()) {
-                logger.warn("Sub-session " + id + " didn't finish logging in, removing it");
-                deleteSubSessionCache(id);
+            // Shutdown all sub-sessions
+            for (SubSessionManager subSessionManager : subSessionManagers.values()) {
+                subSessionManager.shutdown();
             }
-        });
+        } finally {
+            scheduledThreadPool.shutdownNow();
+
+            // Cancel pending logins, clearing them first so cancelling isn't logged as a failure
+            Map<String, PendingLogin> pendingLogins = new HashMap<>(pendingSubSessions);
+            pendingSubSessions.clear();
+            loginExecutor.shutdownNow();
+
+            // New sub-sessions that didn't finish logging in were never saved, so remove their cache
+            for (var entry : pendingLogins.entrySet()) {
+                if (entry.getValue().isNew()) {
+                    String id = entry.getKey();
+                    logger.warn("Sub-session " + id + " didn't finish logging in, removing it");
+                    deleteSubSessionCache(id);
+                }
+            }
+        }
     }
 
     /**
