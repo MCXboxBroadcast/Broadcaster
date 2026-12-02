@@ -365,8 +365,11 @@ public abstract class SessionManagerCore {
         HttpResponse<String> createSessionResponse;
         try {
             createSessionResponse = httpClient.send(createSessionRequest, HttpResponse.BodyHandlers.ofString());
-        } catch (IOException | InterruptedException e) {
-            throw new SessionUpdateException(e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SessionUpdateException("Interrupted while writing the Xbox session", e);
+        } catch (IOException e) {
+            throw new SessionUpdateException("Unable to write the Xbox session", e);
         }
 
         if (createSessionResponse.statusCode() != 200 && createSessionResponse.statusCode() != 201) {
