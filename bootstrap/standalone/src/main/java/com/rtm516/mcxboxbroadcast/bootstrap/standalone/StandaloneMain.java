@@ -2,6 +2,7 @@ package com.rtm516.mcxboxbroadcast.bootstrap.standalone;
 
 import com.rtm516.mcxboxbroadcast.core.BuildData;
 import com.rtm516.mcxboxbroadcast.core.Constants;
+import com.rtm516.mcxboxbroadcast.core.Logger;
 import com.rtm516.mcxboxbroadcast.core.SessionInfo;
 import com.rtm516.mcxboxbroadcast.core.SessionManager;
 import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
@@ -116,8 +117,8 @@ public class StandaloneMain {
 
     private static void updateSessionInfo(SessionInfo sessionInfo) {
         if (config.session().queryServer()) {
+            InetSocketAddress addressToPing = InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort());
             try {
-                InetSocketAddress addressToPing = new InetSocketAddress(sessionInfo.getIp(), sessionInfo.getPort());
                 PongData pong = PingUtil.ping(addressToPing, 1500, TimeUnit.MILLISECONDS).get();
 
                 // Update the session information
@@ -136,9 +137,16 @@ public class StandaloneMain {
                 if (sessionInfo.getHostName().isEmpty()) {
                     sessionInfo.setHostName(sessionManager.getGamertag());
                 }
-            } catch (InterruptedException | ExecutionException e) {
-                if (config.session().configFallback()) {
-                    sessionManager.logger().error("Failed to ping server, falling back to config values", e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException e) {
+                Logger sessionLogger = sessionManager.logger();
+                boolean useConfig = config.session().configFallback();
+                String fallback = useConfig ? " Using configured session information." : "";
+                sessionLogger.warn(PingUtil.describeProbeFailure(addressToPing, e) + fallback);
+                sessionLogger.debug(sessionLogger.getStackTrace(e));
+
+                if (useConfig) {
 
                     sessionInfo.setHostName(config.session().sessionInfo().hostName());
                     sessionInfo.setWorldName(config.session().sessionInfo().worldName());
