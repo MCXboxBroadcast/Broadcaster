@@ -1,3 +1,5 @@
+import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
+
 plugins {
     id("com.rtm516.mcxboxbroadcast.shadow-conventions")
     id("com.rtm516.mcxboxbroadcast.modrinth-uploading-conventions")
@@ -6,6 +8,11 @@ plugins {
 relocate("org.yaml.snakeyaml")
 relocate("org.spongepowered.configurate")
 relocate("com.google.gson")
+// Route MinecraftAuth's factory to the JDK executor without probing host libraries.
+tasks.named<ShadowJar>("shadowJar") {
+    exclude("net/raphimc/minecraftauth/MinecraftAuth.class")
+    relocate("net.raphimc.minecraftauth.MinecraftAuth", "com.rtm516.mcxboxbroadcast.bootstrap.geyser.AuthHttpClientFactory")
+}
 relocate("net.raphimc.minecraftauth")
 relocate("net.lenni0451.commons.httpclient")
 relocate("net.lenni0451.commons.gson")
