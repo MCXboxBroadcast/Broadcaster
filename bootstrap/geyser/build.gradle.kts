@@ -8,19 +8,18 @@ plugins {
 relocate("org.yaml.snakeyaml")
 relocate("org.spongepowered.configurate")
 relocate("com.google.gson")
-// Route MinecraftAuth's factory to the JDK executor without probing host libraries.
+
 tasks.named<ShadowJar>("shadowJar") {
+    // Route MinecraftAuth's factory to the JDK executor without probing host libraries.
     exclude("net/raphimc/minecraftauth/MinecraftAuth.class")
     relocate("net.raphimc.minecraftauth.MinecraftAuth", "com.rtm516.mcxboxbroadcast.bootstrap.geyser.AuthHttpClientFactory")
+
+    // Commons tries Brotli4j first. Resolve that probe to the bundled Java decoder.
+    relocate("com.aayushatharva.brotli4j.decoder.BrotliInputStream", "com.rtm516.mcxboxbroadcast.shaded.org.brotli.dec.BrotliInputStream")
 }
 relocate("net.raphimc.minecraftauth")
 relocate("net.lenni0451.commons.httpclient")
 relocate("net.lenni0451.commons.gson")
-
-// Commons tries Brotli4j first. Resolve that probe to the bundled Java decoder.
-tasks.named<ShadowJar>("shadowJar") {
-    relocate("com.aayushatharva.brotli4j.decoder.BrotliInputStream", "com.rtm516.mcxboxbroadcast.shaded.org.brotli.dec.BrotliInputStream")
-}
 relocate("org.brotli.dec")
 relocate("io.airlift.compress")
 
