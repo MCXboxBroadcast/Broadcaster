@@ -10,6 +10,8 @@ methanol = "1.7.0"
 minecraftauth = "5.0.2"
 gson = "2.11.0"
 sqlite = "3.50.2.0"
+brotli = "0.1.2"
+aircompressor = "2.0.3"
 configurate = "4.2.0-GeyserMC-20251111.004649-11"
 configurate-core = "4.2.0-GeyserMC-20251111.004649-12"
 
@@ -56,6 +58,8 @@ minecraftauth = { group = "net.raphimc", name = "MinecraftAuth", version.ref = "
 nethernet-transport = { group = "org.cloudburstmc.netty", name = "netty-transport-nethernet", version.ref = "network" }
 
 sqlite = { group = "org.xerial", name = "sqlite-jdbc", version.ref = "sqlite" }
+brotli-dec = { group = "org.brotli", name = "dec", version.ref = "brotli" }
+aircompressor = { group = "io.airlift", name = "aircompressor", version.ref = "aircompressor" }
 
 [bundles]
 geyser = [
