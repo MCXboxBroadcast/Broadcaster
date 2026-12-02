@@ -34,6 +34,7 @@ public class Constants {
     public static final URI FRIEND_REQUESTS = URI.create("https://peoplehub.xboxlive.com/users/me/people/friendrequests(received)");
     public static final URI SOCIAL_SUMMARY = URI.create("https://social.xboxlive.com/users/me/summary");
     public static final String FRIEND = "https://social.xboxlive.com/users/me/people/friends/v2/xuid(%s)";
+    public static final URI PRIVACY_SETTINGS = URI.create("https://privacy.xboxlive.com/users/me/privacy/settings");
 
     public static final String GALLERY = "https://persona.franchise.minecraft-services.net/api/v1.0/gallery";
 

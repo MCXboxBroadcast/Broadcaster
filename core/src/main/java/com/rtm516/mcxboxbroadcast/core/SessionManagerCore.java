@@ -5,6 +5,7 @@ import com.google.gson.JsonParseException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.AgeVerificationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
+import com.rtm516.mcxboxbroadcast.core.models.privacy.PrivacySettingsResponse;
 import com.rtm516.mcxboxbroadcast.core.models.session.CreateHandleRequest;
 import com.rtm516.mcxboxbroadcast.core.models.session.CreateHandleResponse;
 import com.rtm516.mcxboxbroadcast.core.models.session.SessionRef;
@@ -161,6 +162,8 @@ public abstract class SessionManagerCore {
         }
 
         logger.info("Successfully authenticated as " + getGamertag() + " (" + getXuid() + ") with " + socialSummary().targetFriendCount() + "/" + Constants.MAX_FRIENDS + " friends");
+
+        checkPrivacySettings();
 
         if (handleFriendship()) {
             logger.info("Waiting for friendship to be processed...");
@@ -522,6 +525,41 @@ public abstract class SessionManagerCore {
         }
 
         return new SocialSummaryResponse(-1, -1, -1, false, false, false, false, "", -1, false, -1, -1, -1, "");
+    }
+
+    /**
+     * Warn if the account's online status is hidden, as that hides the session from friends
+     */
+    private void checkPrivacySettings() {
+        HttpRequest privacySettingsRequest = HttpRequest.newBuilder()
+            .uri(Constants.PRIVACY_SETTINGS)
+            .header("Authorization", getTokenHeader())
+            .header("x-xbl-contract-version", "2")
+            .GET()
+            .build();
+
+        try {
+            HttpResponse<String> response = httpClient.send(privacySettingsRequest, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                logger.debug("Unable to check privacy settings, got status " + response.statusCode() + ": " + response.body());
+                return;
+            }
+
+            PrivacySettingsResponse settings = Constants.GSON.fromJson(response.body(), PrivacySettingsResponse.class);
+            if (settings == null || settings.settings() == null) {
+                logger.debug("Unable to check privacy settings, unexpected response: " + response.body());
+                return;
+            }
+
+            for (PrivacySettingsResponse.Setting setting : settings.settings()) {
+                if ("SharePresence".equals(setting.setting()) && "Blocked".equals(setting.value())) {
+                    logger.warn("The privacy setting 'Others can see if you're online' is set to 'Only Me' for " + getGamertag() + ", friends will not see the session in their friends list");
+                    logger.warn("Change it to 'Everyone' or 'Friends' at https://www.xbox.com/user/settings/privacy-and-safety");
+                }
+            }
+        } catch (JsonParseException | IOException | InterruptedException e) {
+            logger.debug("Unable to check privacy settings: " + e.getMessage());
+        }
     }
 
     /**
