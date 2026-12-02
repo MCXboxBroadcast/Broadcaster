@@ -24,6 +24,7 @@ import org.geysermc.geyser.api.extension.Extension;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.http.HttpTimeoutException;
 import java.util.concurrent.TimeUnit;
 
 public class MCXboxBroadcastExtension implements Extension {
@@ -240,7 +241,13 @@ public class MCXboxBroadcastExtension implements Extension {
         try {
             sessionManager.updateSession(sessionInfo);
         } catch (SessionUpdateException e) {
-            sessionManager.logger().error("Failed to update session information!", e);
+            Logger sessionLogger = sessionManager.logger();
+            if (e.getCause() instanceof HttpTimeoutException) {
+                sessionLogger.warn("Xbox session update timed out. The next scheduled update will retry.");
+                sessionLogger.debug(sessionLogger.getStackTrace(e));
+            } else {
+                sessionLogger.error("Failed to update session information!", e);
+            }
         }
     }
 }
