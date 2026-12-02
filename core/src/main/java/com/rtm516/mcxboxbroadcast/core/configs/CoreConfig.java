@@ -38,14 +38,14 @@ public interface CoreConfig {
     @ConfigSerializable
     interface SessionConfig {
         @Comment("""
-            The address of the server to relay joins to
+            The hostname or IP address of the NetherNet HTTP(S) signaling endpoint for joins
             auto uses the address Geyser is bound to, or 127.0.0.1 for standalone""")
         @DefaultString("auto")
         String remoteAddress();
 
         @Comment("""
-            The port of the server to relay joins to
-            auto uses Geyser's Bedrock port, or 19132 for standalone""")
+            The TCP port that serves /v1/join, often 443 for an external signaling provider
+            auto uses Geyser's signaling port, or 19132 for standalone""")
         @DefaultString("auto")
         String remotePort();
 

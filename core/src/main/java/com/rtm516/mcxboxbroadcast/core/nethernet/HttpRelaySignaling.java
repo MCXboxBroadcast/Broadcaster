@@ -2,6 +2,7 @@ package com.rtm516.mcxboxbroadcast.core.nethernet;
 
 import com.rtm516.mcxboxbroadcast.core.Constants;
 import com.rtm516.mcxboxbroadcast.core.Logger;
+import com.rtm516.mcxboxbroadcast.core.ping.PingUtil;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 import io.netty.util.NetUtil;
 import io.netty.util.concurrent.ScheduledFuture;
@@ -142,7 +143,8 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
         http.connect(target).whenComplete((iceServers, error) -> {
             if (error != null) {
                 http.close();
-                relayFailed(offer, ERROR_SERVER_NOT_FOUND, (error.getCause() != null ? error.getCause() : error).getMessage());
+                logger.warn(PingUtil.describeProbeFailure(target, error));
+                sendRelayError(offer, ERROR_SERVER_NOT_FOUND);
                 return;
             }
 
@@ -171,7 +173,10 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
 
     private void relayFailed(PendingOffer offer, int errorCode, String reason) {
         logger.error("Failed to relay offer from " + offer.sender + " to " + targetString() + ": " + reason);
-        
+        sendRelayError(offer, errorCode);
+    }
+
+    private void sendRelayError(PendingOffer offer, int errorCode) {
         try {
             sendSignal(offer.sender, NetherNetConstants.RTC_NEGOTIATION_CONNECT_ERROR + " " + offer.connectionId + " " + errorCode);
         } catch (IllegalStateException e) {
@@ -206,7 +211,7 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
     }
 
     private String targetString() {
-        return target.getHostString() + ":" + target.getPort();
+        return PingUtil.endpointAddress(target);
     }
 
     private class PendingOffer {
