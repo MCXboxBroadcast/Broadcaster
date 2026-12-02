@@ -180,11 +180,6 @@ public class MCXboxBroadcastExtension implements Extension {
             sessionInfo.setPlayers(this.geyserApi().onlineConnections().size());
             sessionInfo.setMaxPlayers(GeyserImpl.getInstance().config().motd().maxPlayers()); // TODO Find API equivalent
 
-            // Fallback to the gamertag if the host name is empty
-            if (sessionInfo.getHostName().isEmpty()) {
-                sessionInfo.setHostName(sessionManager.getGamertag());
-            }
-
             sessionInfo.setIp(ip);
             sessionInfo.setPort(port);
 
@@ -209,11 +204,6 @@ public class MCXboxBroadcastExtension implements Extension {
 
         sessionInfo.setPlayers(event.playerCount());
         sessionInfo.setMaxPlayers(event.maxPlayerCount());
-
-        // Fallback to the gamertag if the host name is empty
-        if (sessionInfo.getHostName().isEmpty()) {
-            sessionInfo.setHostName(sessionManager.getGamertag());
-        }
     }
 
 

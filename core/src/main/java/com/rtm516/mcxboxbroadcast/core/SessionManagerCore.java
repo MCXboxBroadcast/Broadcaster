@@ -163,6 +163,15 @@ public abstract class SessionManagerCore {
 
         logger.info("Successfully authenticated as " + getGamertag() + " (" + getXuid() + ") with " + socialSummary().targetFriendCount() + "/" + Constants.MAX_FRIENDS + " friends");
 
+        if (sessionInfo != null) {
+            if (sessionInfo.getHostName().isEmpty()) {
+                sessionInfo.setHostName(getGamertag());
+            }
+            if (sessionInfo.getWorldName().isEmpty()) {
+                sessionInfo.setWorldName(sessionInfo.getHostName());
+            }
+        }
+
         checkPrivacySettings();
 
         if (handleFriendship()) {
