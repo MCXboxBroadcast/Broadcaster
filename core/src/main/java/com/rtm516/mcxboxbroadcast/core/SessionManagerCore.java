@@ -85,10 +85,8 @@ public abstract class SessionManagerCore {
     private boolean fullRecoveryRequired;
     private boolean lastRecoveryTargeted;
     private boolean refreshShowcase;
-    private boolean reportDisconnect;
     private int recoveryAttempts;
     private long healthySince;
-    private Throwable disconnectCause;
 
     /**
      * Create an instance of SessionManager
@@ -536,9 +534,6 @@ public abstract class SessionManagerCore {
 
     private void requestRecovery(boolean full, Throwable cause) {
         fullRecoveryRequired |= full;
-        if (disconnectCause == null) {
-            disconnectCause = cause;
-        }
         if (recovering) {
             return;
         }
@@ -550,7 +545,16 @@ public abstract class SessionManagerCore {
             fullRecoveryRequired = true;
         }
         recovering = true;
-        reportDisconnect = true;
+        if (!full) {
+            if (!rtaHealthy()) {
+                logger.warn("RTA WebSocket disconnected, recreating broadcast session");
+            } else if (fullRecoveryRequired) {
+                logger.warn("Replacement NetherNet signaling disconnected, recreating broadcast session");
+            } else {
+                logger.warn("NetherNet signaling disconnected (RTA healthy), reconnecting");
+            }
+            logDisconnectCause(cause);
+        }
         scheduleLifecycle(recoveryAttempts == 0 ? Duration.ZERO : recoveryDelay());
     }
 
@@ -623,11 +627,6 @@ public abstract class SessionManagerCore {
         recoveryAttempts = Math.min(recoveryAttempts + 1, Integer.MAX_VALUE - 1);
         try {
             if (!fullRecoveryRequired && rtaHealthy()) {
-                if (reportDisconnect) {
-                    logger.warn("NetherNet signaling disconnected (RTA healthy), reconnecting");
-                    reportDisconnect = false;
-                }
-                logDisconnectCause();
                 try {
                     connectNetherNet(true);
                     if (!connectionsHealthy()) {
@@ -644,16 +643,7 @@ public abstract class SessionManagerCore {
                     }
                     logLifecycleFailure("NetherNet signaling recovery unsuccessful, recreating broadcast session", e);
                 }
-            } else if (reportDisconnect) {
-                if (!rtaHealthy()) {
-                    logger.warn("RTA WebSocket disconnected, recreating broadcast session");
-                } else if (lastRecoveryTargeted && !refreshShowcase) {
-                    logger.warn("Replacement NetherNet signaling disconnected, recreating broadcast session");
-                }
-                reportDisconnect = false;
             }
-
-            logDisconnectCause();
             fullRecoveryRequired = true;
             createSession(refreshShowcase);
             resetRenewalDeadline();
@@ -679,7 +669,6 @@ public abstract class SessionManagerCore {
         recovering = false;
         fullRecoveryRequired = false;
         refreshShowcase = false;
-        disconnectCause = null;
     }
 
     private static Duration longerDelay(Duration first, Duration second) {
@@ -696,9 +685,7 @@ public abstract class SessionManagerCore {
         return delay.compareTo(maximum) > 0 ? maximum.toNanos() : delay.toNanos();
     }
 
-    private void logDisconnectCause() {
-        Throwable cause = disconnectCause;
-        disconnectCause = null;
+    private void logDisconnectCause(Throwable cause) {
         if (cause == null || cause instanceof ClosedChannelException) {
             return;
         }
@@ -980,7 +967,6 @@ public abstract class SessionManagerCore {
                 lifecycleTask = null;
             }
             recovering = false;
-            disconnectCause = null;
             try {
                 closeRtaWebsocket();
             } finally {
