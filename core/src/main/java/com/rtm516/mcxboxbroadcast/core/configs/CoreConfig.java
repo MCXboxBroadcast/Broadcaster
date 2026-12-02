@@ -45,7 +45,7 @@ public interface CoreConfig {
 
         @Comment("""
             The port of the server to relay joins to
-            auto uses Geyser's Bedrock port, or 19132 for standalone""")
+            auto uses Geyser's signaling port, or 19132 for standalone""")
         @DefaultString("auto")
         String remotePort();
 

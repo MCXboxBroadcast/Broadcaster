@@ -167,8 +167,12 @@ public class MCXboxBroadcastExtension implements Extension {
                 }
             }
 
-            // Get the server port to relay joins to
-            int port = this.geyserApi().bedrockListener().port();
+            // Geyser can serve HTTP signaling on a separate TCP port.
+            var geyserConfig = GeyserImpl.getInstance().config();
+            int port = geyserConfig.bedrock().signaling().port();
+            if (port <= 0) {
+                port = this.geyserApi().bedrockListener().port();
+            }
             if (!config.session().remotePort().equals("auto")) {
                 port = Integer.parseInt(config.session().remotePort());
             }
@@ -178,7 +182,7 @@ public class MCXboxBroadcastExtension implements Extension {
             sessionInfo.setHostName(this.geyserApi().bedrockListener().secondaryMotd());
             sessionInfo.setWorldName(this.geyserApi().bedrockListener().primaryMotd());
             sessionInfo.setPlayers(this.geyserApi().onlineConnections().size());
-            sessionInfo.setMaxPlayers(GeyserImpl.getInstance().config().motd().maxPlayers()); // TODO Find API equivalent
+            sessionInfo.setMaxPlayers(geyserConfig.motd().maxPlayers()); // TODO Find API equivalent
 
             // Fallback to the gamertag if the host name is empty
             if (sessionInfo.getHostName().isEmpty()) {
