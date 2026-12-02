@@ -35,6 +35,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -68,7 +69,9 @@ public class SessionManager extends SessionManagerCore {
      */
     public SessionManager(StorageManager storageManager, NotificationManager notificationManager, Logger logger) {
         super(storageManager, notificationManager, logger.prefixed("Primary Session"));
-        this.scheduledThreadPool = Executors.newScheduledThreadPool(5, new NamedThreadFactory("MCXboxBroadcast Thread"));
+        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(5, new NamedThreadFactory("MCXboxBroadcast Thread"));
+        scheduler.setRemoveOnCancelPolicy(true);
+        this.scheduledThreadPool = scheduler;
         // Logins block so we have a separate executor for them
         this.loginExecutor = Executors.newCachedThreadPool(new NamedThreadFactory("MCXboxBroadcast Login"));
         this.subSessionManagers = new ConcurrentHashMap<>();
@@ -363,17 +366,19 @@ public class SessionManager extends SessionManagerCore {
 
     @Override
     public synchronized void updateNonces() throws SessionUpdateException {
+        ensureSessionApiReady();
         // Get session
         HttpRequest createSessionRequest = HttpRequest.newBuilder()
             .uri(URI.create(Constants.CREATE_SESSION.formatted(this.sessionInfo.getSessionId())))
             .header("Content-Type", "application/json")
-            .header("Authorization", getTokenHeader())
+            .header("Authorization", sessionAuthorization())
             .header("x-xbl-contract-version", "107")
             .GET()
             .build();
 
         try {
             HttpResponse<String> createSessionResponse = httpClient.send(createSessionRequest, HttpResponse.BodyHandlers.ofString());
+            checkSessionApiRateLimit(createSessionResponse, "Xbox session membership read");
             CreateSessionResponse sessionResponse = Constants.GSON.fromJson(createSessionResponse.body(), CreateSessionResponse.class);
 
             if (sessionResponse == null) {
@@ -420,8 +425,11 @@ public class SessionManager extends SessionManagerCore {
                 // Check member count even if nothing changed, so we can rotate if needed
                 checkMemberCount(sessionResponse.members().size());
             }
-        } catch (IOException | InterruptedException e) {
-            throw new SessionUpdateException("Failed to get session for nonces, joining will not work: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SessionUpdateException("Interrupted while reading Xbox session membership", e);
+        } catch (IOException e) {
+            throw new SessionUpdateException("Failed to read Xbox session membership", e);
         }
     }
 
@@ -524,27 +532,30 @@ public class SessionManager extends SessionManagerCore {
      * Stop the current session and close the websocket
      */
     public void shutdown() {
-        super.shutdown();
+        try {
+            super.shutdown();
 
-        // Shutdown all sub-sessions
-        for (SubSessionManager subSessionManager : subSessionManagers.values()) {
-            subSessionManager.shutdown();
-        }
-
-        scheduledThreadPool.shutdownNow();
-
-        // Cancel pending logins, clearing them first so cancelling isn't logged as a failure
-        Map<String, PendingLogin> pendingLogins = new HashMap<>(pendingSubSessions);
-        pendingSubSessions.clear();
-        loginExecutor.shutdownNow();
-
-        // New sub-sessions that didn't finish logging in were never saved, so remove their cache
-        pendingLogins.forEach((id, pendingLogin) -> {
-            if (pendingLogin.isNew()) {
-                logger.warn("Sub-session " + id + " didn't finish logging in, removing it");
-                deleteSubSessionCache(id);
+            // Shutdown all sub-sessions
+            for (SubSessionManager subSessionManager : subSessionManagers.values()) {
+                subSessionManager.shutdown();
             }
-        });
+        } finally {
+            scheduledThreadPool.shutdownNow();
+
+            // Cancel pending logins, clearing them first so cancelling isn't logged as a failure
+            Map<String, PendingLogin> pendingLogins = new HashMap<>(pendingSubSessions);
+            pendingSubSessions.clear();
+            loginExecutor.shutdownNow();
+
+            // New sub-sessions that didn't finish logging in were never saved, so remove their cache
+            for (var entry : pendingLogins.entrySet()) {
+                if (entry.getValue().isNew()) {
+                    String id = entry.getKey();
+                    logger.warn("Sub-session " + id + " didn't finish logging in, removing it");
+                    deleteSubSessionCache(id);
+                }
+            }
+        }
     }
 
     /**

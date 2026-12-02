@@ -4,17 +4,23 @@ import com.github.mizosoft.methanol.Methanol;
 import com.google.gson.JsonParseException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.AgeVerificationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
+import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
-import com.rtm516.mcxboxbroadcast.core.models.privacy.PrivacySettingsResponse;
+import com.rtm516.mcxboxbroadcast.core.models.session.Connection;
 import com.rtm516.mcxboxbroadcast.core.models.session.CreateHandleRequest;
 import com.rtm516.mcxboxbroadcast.core.models.session.CreateHandleResponse;
 import com.rtm516.mcxboxbroadcast.core.models.session.JoinSessionRequest;
 import com.rtm516.mcxboxbroadcast.core.models.session.SessionRef;
+import com.rtm516.mcxboxbroadcast.core.models.privacy.PrivacySettingsResponse;
 import com.rtm516.mcxboxbroadcast.core.models.session.SocialSummaryResponse;
 import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 import com.rtm516.mcxboxbroadcast.core.nethernet.HttpRelaySignaling;
+import io.netty.handler.codec.http.websocketx.WebSocketClientHandshakeException;
+import io.netty.handler.timeout.ReadTimeoutException;
+import net.lenni0451.commons.httpclient.exceptions.HttpRequestException;
 import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
+import net.raphimc.minecraftauth.bedrock.model.MinecraftSession;
 
 import java.io.File;
 import java.io.IOException;
@@ -23,11 +29,17 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -37,7 +49,8 @@ import java.util.concurrent.TimeoutException;
 public abstract class SessionManagerCore {
     private static final Duration RTA_RENEWAL_INTERVAL = Duration.ofMinutes(90);
     private static final Duration RTA_RENEWAL_RETRY = Duration.ofMinutes(1);
-    private static final long MAX_RECOVERY_DELAY_SECONDS = 60;
+    private static final Duration STABLE_CONNECTION = Duration.ofMinutes(1);
+    private static final long MAX_RECOVERY_DELAY_MILLIS = 60_000;
 
     private final AuthManager authManager;
     private final FriendManager friendManager;
@@ -60,11 +73,22 @@ public abstract class SessionManagerCore {
     protected boolean allowIpv6 = false;
 
     private HttpRelaySignaling signaling;
-    private ScheduledFuture<?> rtaRenewal;
-    private ScheduledFuture<?> recoveryRetry;
-    private long recoveryAttempt;
-    private long recoveryDelaySeconds = 1;
-    private boolean stopped;
+    // Lifecycle work and primary session writes share this object's monitor. Transport callbacks
+    // enqueue work without taking it. Shutdown can cancel the worker before waiting for the monitor.
+    private volatile ScheduledFuture<?> lifecycleTask;
+    private volatile boolean stopped;
+    private long lifecycleGeneration;
+    private long renewalDeadline;
+    private long sessionApiDeadline;
+    private boolean sessionApiLimited;
+    private boolean recovering;
+    private boolean fullRecoveryRequired;
+    private boolean lastRecoveryTargeted;
+    private boolean refreshShowcase;
+    private boolean reportDisconnect;
+    private int recoveryAttempts;
+    private long healthySince;
+    private Throwable disconnectCause;
 
     /**
      * Create an instance of SessionManager
@@ -197,7 +221,7 @@ public abstract class SessionManagerCore {
             }
 
             try {
-                createSession();
+                createSession(true);
                 updatePresence();
             } catch (SessionCreationException | SessionUpdateException | RuntimeException e) {
                 closeRtaWebsocket();
@@ -206,9 +230,24 @@ public abstract class SessionManagerCore {
             }
 
             logger.info("Creation of Xbox LIVE session was successful!");
-            initialized = true;
-            scheduleRtaRenewal(RTA_RENEWAL_INTERVAL);
+            startLifecycle();
             authManager.setOnDeviceTokenRefreshCallback(() -> executeSessionTask(this::refreshSession));
+        }
+    }
+
+    synchronized void startLifecycle() {
+        if (stopped) {
+            return;
+        }
+        initialized = true;
+        if (sessionInfo != null) {
+            resetRenewalDeadline();
+            healthySince = nanoTime();
+            if (connectionsHealthy()) {
+                scheduleLifecycle(RTA_RENEWAL_INTERVAL);
+            } else {
+                requestRecovery(false, null);
+            }
         }
     }
 
@@ -225,35 +264,49 @@ public abstract class SessionManagerCore {
      * @throws SessionCreationException If the initial creation of the session fails
      * @throws SessionUpdateException If the updating of the session information fails
      */
-    private void createSession() throws SessionCreationException, SessionUpdateException {
-        cancelRtaRenewal();
+    void createSession(boolean initializeShowcase) throws SessionCreationException, SessionUpdateException {
+        ensureSessionApiReady();
+        try {
+            createSessionInternal(initializeShowcase);
+        } catch (SessionCreationException | SessionUpdateException | RuntimeException e) {
+            closeRtaWebsocket();
+            shutdownNetherNet();
+            throw e;
+        }
+    }
+
+    private void createSessionInternal(boolean initializeShowcase) throws SessionCreationException, SessionUpdateException {
         // We only need a websocket for the primary session manager
         if (this.sessionInfo != null) {
             // Update the current session XUID
             this.sessionInfo.setXuid(getXuid());
 
             closeRtaWebsocket();
+            shutdownNetherNet();
             rtaWebsocket = connectRtaWebsocket();
             this.sessionInfo.setConnectionId(rtaWebsocket.getConnectionId());
 
-            setupNetherNet();
-
-            if (this.signaling == null || !this.signaling.isActive()) {
-                throw new SessionCreationException("Unable to start NetherNet signaling");
-            }
+            connectNetherNet(false);
         }
 
         // Set the showcase image to the current screenshot
-        File imageFile = storageManager.screenshot();
-        if (imageFile.exists()) {
-            logger.info("Setting showcase image");
-            if (galleryManager.setShowcase(imageFile)) {
-                logger.info("Successfully set showcase image");
+        ensureRunning();
+        if (initializeShowcase) {
+            File imageFile = storageManager.screenshot();
+            if (imageFile.exists()) {
+                logger.info("Setting showcase image");
+                if (galleryManager.setShowcase(imageFile)) {
+                    logger.info("Successfully set showcase image");
+                }
             }
         }
 
         publishSession();
+        if (sessionInfo != null && !connectionsHealthy()) {
+            throw new SessionCreationException("A session WebSocket closed during publication");
+        }
 
+        ensureRunning();
         onSessionCreated();
     }
 
@@ -271,13 +324,7 @@ public abstract class SessionManagerCore {
      * @throws SessionUpdateException If the updating of the session information fails
      */
     protected void publishSession() throws SessionCreationException, SessionUpdateException {
-        // Get the token for authentication
-        String token;
-        try {
-            token = getAuthManager().getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader();
-        } catch (Exception e) {
-            throw new SessionCreationException("Failed to get authorization headers: " + e.getMessage());
-        }
+        ensureSessionApiReady();
 
         // Push the session information to the session directory
         writeSession();
@@ -294,12 +341,13 @@ public abstract class SessionManagerCore {
         );
 
         // Make the request to create the session handle
+        ensureSessionApiReady();
         HttpRequest createHandleRequest;
         try {
             createHandleRequest = HttpRequest.newBuilder()
                 .uri(Constants.CREATE_HANDLE)
                 .header("Content-Type", "application/json")
-                .header("Authorization", token)
+                .header("Authorization", sessionAuthorization())
                 .header("x-xbl-contract-version", "107")
                 .POST(HttpRequest.BodyPublishers.ofString(Constants.GSON.toJson(createHandleContent)))
                 .build();
@@ -311,20 +359,31 @@ public abstract class SessionManagerCore {
         HttpResponse<String> createHandleResponse;
         try {
             createHandleResponse = httpClient.send(createHandleRequest, HttpResponse.BodyHandlers.ofString());
-            if (this.sessionInfo != null) {
-                CreateHandleResponse parsedResponse = Constants.GSON.fromJson(createHandleResponse.body(), CreateHandleResponse.class);
-                sessionInfo.setHandleId(parsedResponse.id());
-            }
-        } catch (JsonParseException | IOException | InterruptedException e) {
-            throw new SessionCreationException(e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SessionCreationException("Interrupted while creating the Xbox activity handle", e);
+        } catch (IOException e) {
+            throw new SessionCreationException("Unable to create the Xbox activity handle", e);
         }
 
+        checkSessionApiRateLimit(createHandleResponse, "Xbox activity handle creation");
         lastSessionResponse = createHandleResponse.body();
 
         // Check to make sure the handle was created
         if (createHandleResponse.statusCode() != 200 && createHandleResponse.statusCode() != 201) {
             logger.debug("Failed to create session handle '"  + lastSessionResponse + "' (" + createHandleResponse.statusCode() + ")");
             throw new SessionCreationException("Unable to create session handle, got status " + createHandleResponse.statusCode() + " trying to create: " + createHandleResponse.body());
+        }
+        if (this.sessionInfo != null) {
+            try {
+                CreateHandleResponse parsedResponse = Constants.GSON.fromJson(createHandleResponse.body(), CreateHandleResponse.class);
+                if (parsedResponse == null || parsedResponse.id() == null) {
+                    throw new SessionCreationException("Xbox activity response did not contain a handle ID");
+                }
+                sessionInfo.setHandleId(parsedResponse.id());
+            } catch (JsonParseException e) {
+                throw new SessionCreationException("Unable to parse Xbox activity handle response", e);
+            }
         }
     }
 
@@ -353,12 +412,13 @@ public abstract class SessionManagerCore {
      * @throws SessionUpdateException If the update fails
      */
     protected String updateSessionInternal(String url, Object data) throws SessionUpdateException {
+        ensureSessionApiReady();
         HttpRequest createSessionRequest;
         try {
             createSessionRequest = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .header("Content-Type", "application/json")
-                .header("Authorization", getTokenHeader())
+                .header("Authorization", sessionAuthorization())
                 .header("x-xbl-contract-version", "107")
                 .PUT(HttpRequest.BodyPublishers.ofString(Constants.GSON.toJson(data)))
                 .build();
@@ -369,10 +429,14 @@ public abstract class SessionManagerCore {
         HttpResponse<String> createSessionResponse;
         try {
             createSessionResponse = httpClient.send(createSessionRequest, HttpResponse.BodyHandlers.ofString());
-        } catch (IOException | InterruptedException e) {
-            throw new SessionUpdateException(e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SessionUpdateException("Interrupted while writing the Xbox session", e);
+        } catch (IOException e) {
+            throw new SessionUpdateException("Unable to write the Xbox session", e);
         }
 
+        checkSessionApiRateLimit(createSessionResponse, "Xbox session write");
         if (createSessionResponse.statusCode() != 200 && createSessionResponse.statusCode() != 201) {
             logger.info("Got update session response: " + createSessionResponse.body());
             throw new SessionUpdateException("Unable to update session information, got status " + createSessionResponse.statusCode() + " trying to update: " + createSessionResponse.body());
@@ -381,50 +445,51 @@ public abstract class SessionManagerCore {
         return createSessionResponse.body();
     }
 
-    /**
-     * Check the session connections before writing regular updates. An RTA close event usually
-     * starts recovery first, but this also detects missed close events and NetherNet failures.
-     */
+    /** Fallback watchdog, called at the existing session update interval. */
     protected synchronized boolean checkConnection() {
-        if (!initialized || recoveryRetry != null) {
+        if (!initialized || stopped || recovering) {
             return false;
         }
-
-        boolean rtaIsOpen = rtaWebsocket != null && rtaWebsocket.isOpen();
-        boolean signalingIsOpen = signaling != null && signaling.isActive();
-        if (!rtaIsOpen || !signalingIsOpen) {
-            logger.warn("Session connection lost (RTA open: " + rtaIsOpen + ", NetherNet active: " + signalingIsOpen + "), re-creating session...");
-            recoverSession();
-            // Recovery writes the session itself, or has scheduled a retry.
+        if (!connectionsHealthy()) {
+            requestRecovery(false, null);
             return false;
         }
-        return true;
+        return sessionApiCooldown().isZero();
     }
 
     void onRtaClosed(RtaWebsocketClient websocket, int code, String reason) {
         executeSessionTask(() -> {
             synchronized (this) {
-                if (!initialized || websocket != rtaWebsocket || recoveryRetry != null) {
-                    return;
+                if (initialized && !stopped && websocket == rtaWebsocket) {
+                    logger.debug("Recovering after RTA close " + code + " " + reason);
+                    requestRecovery(false, null);
                 }
-
-                logger.warn("RTA WebSocket disconnected (" + code + ")"
-                    + (reason.isEmpty() ? "" : ": " + reason) + ", re-creating session...");
-                recoverSession();
             }
         });
     }
 
-    void onRtaSessionChanged() {
+    void onNetherNetClosed(HttpRelaySignaling connection, Throwable cause) {
         executeSessionTask(() -> {
             synchronized (this) {
-                if (!initialized || recoveryRetry != null) {
+                if (initialized && !stopped && connection == signaling) {
+                    requestRecovery(false, cause);
+                }
+            }
+        });
+    }
+
+    void onRtaSessionChanged(RtaWebsocketClient websocket) {
+        executeSessionTask(() -> {
+            synchronized (this) {
+                if (!initialized || stopped || recovering || websocket != rtaWebsocket || !sessionApiCooldown().isZero()) {
                     return;
                 }
 
                 try {
                     // Read current membership even if RTA was renewed after the notification arrived.
                     updateNonces();
+                } catch (SessionRateLimitException e) {
+                    logger.debug("Session membership update deferred for " + retrySeconds(sessionApiCooldown()) + " seconds");
                 } catch (SessionUpdateException e) {
                     logger.error("Failed to update session nonces", e);
                 }
@@ -433,6 +498,9 @@ public abstract class SessionManagerCore {
     }
 
     private void executeSessionTask(Runnable task) {
+        if (stopped) {
+            return;
+        }
         try {
             scheduledThread().execute(task);
         } catch (RejectedExecutionException ignored) {
@@ -441,94 +509,237 @@ public abstract class SessionManagerCore {
     }
 
     private synchronized void refreshSession() {
-        if (!initialized) {
+        if (!initialized || stopped) {
+            return;
+        }
+        if (sessionInfo != null) {
+            refreshShowcase = true;
+            requestRecovery(true, null);
             return;
         }
 
         try {
-            logger.debug("Device token refreshed, recreating session...");
-            createSession();
-            connectionRestored();
+            createSession(true);
             logger.debug("Session recreated after device token refresh");
         } catch (SessionCreationException | SessionUpdateException | RuntimeException e) {
             logger.error("Failed to recreate session after device token refresh", e);
-            if (sessionInfo != null && recoveryRetry == null) {
-                scheduleRecoveryRetry();
+        }
+    }
+
+    private boolean rtaHealthy() {
+        return rtaWebsocket != null && rtaWebsocket.isOpen();
+    }
+
+    private boolean connectionsHealthy() {
+        return rtaHealthy() && signaling != null && signaling.isActive();
+    }
+
+    private void requestRecovery(boolean full, Throwable cause) {
+        fullRecoveryRequired |= full;
+        if (disconnectCause == null) {
+            disconnectCause = cause;
+        }
+        if (recovering) {
+            return;
+        }
+        if (nanoTime() - healthySince >= STABLE_CONNECTION.toNanos()) {
+            recoveryAttempts = 0;
+            lastRecoveryTargeted = false;
+        } else if (lastRecoveryTargeted) {
+            // A replacement that fails again before it settles needs a fresh publication.
+            fullRecoveryRequired = true;
+        }
+        recovering = true;
+        reportDisconnect = true;
+        scheduleLifecycle(recoveryAttempts == 0 ? Duration.ZERO : recoveryDelay());
+    }
+
+    private Duration recoveryDelay() {
+        long base = Math.min(1_000L << Math.min(recoveryAttempts, 6), MAX_RECOVERY_DELAY_MILLIS);
+        long minimum = base == MAX_RECOVERY_DELAY_MILLIS ? base * 3 / 4 : base;
+        long maximum = Math.min(base + base / 4, MAX_RECOVERY_DELAY_MILLIS);
+        return Duration.ofMillis(ThreadLocalRandom.current().nextLong(minimum, maximum + 1));
+    }
+
+    long nanoTime() {
+        return System.nanoTime();
+    }
+
+    private void resetRenewalDeadline() {
+        renewalDeadline = nanoTime() + RTA_RENEWAL_INTERVAL.toNanos();
+    }
+
+    private void scheduleLifecycle(Duration delay) {
+        if (stopped) {
+            return;
+        }
+        if (lifecycleTask != null) {
+            lifecycleTask.cancel(false);
+        }
+        try {
+            long generation = ++lifecycleGeneration;
+            lifecycleTask = scheduledThread().schedule(() -> runLifecycle(generation), delayNanos(delay), TimeUnit.NANOSECONDS);
+        } catch (RejectedExecutionException ignored) {
+            lifecycleTask = null;
+            recovering = false;
+        }
+    }
+
+    private synchronized void runLifecycle(long generation) {
+        if (generation != lifecycleGeneration || stopped || !initialized) {
+            return;
+        }
+
+        if (!recovering && !connectionsHealthy()) {
+            requestRecovery(false, null);
+            return;
+        }
+        if (recovering) {
+            recoverSession();
+        } else {
+            try {
+                renewRtaWebsocket();
+                resetRenewalDeadline();
+            } catch (SessionCreationException | SessionUpdateException | RuntimeException e) {
+                if (!stopped) {
+                    Duration delay = longerDelay(RTA_RENEWAL_RETRY, sessionApiCooldown());
+                    renewalDeadline = nanoTime() + delayNanos(delay);
+                    logLifecycleFailure("RTA renewal failed, retrying in " + retrySeconds(delay) + " seconds", e);
+                }
+            }
+        }
+
+        if (!stopped && !recovering) {
+            if (!connectionsHealthy()) {
+                requestRecovery(false, null);
+            } else {
+                scheduleLifecycle(Duration.ofNanos(Math.max(0, renewalDeadline - nanoTime())));
             }
         }
     }
 
     private void recoverSession() {
+        long started = nanoTime();
+        recoveryAttempts = Math.min(recoveryAttempts + 1, Integer.MAX_VALUE - 1);
         try {
-            createSession();
-            connectionRestored();
-            logger.info("WebSocket session reconnected");
+            if (!fullRecoveryRequired && rtaHealthy()) {
+                if (reportDisconnect) {
+                    logger.warn("NetherNet signaling disconnected (RTA healthy), reconnecting");
+                    reportDisconnect = false;
+                }
+                logDisconnectCause();
+                try {
+                    connectNetherNet(true);
+                    if (!connectionsHealthy()) {
+                        throw new SessionCreationException("A session WebSocket closed during signaling recovery");
+                    }
+                    connectionRestored(true);
+                    logger.info("NetherNet signaling reconnected in " + elapsedSeconds(started) + " seconds");
+                    return;
+                } catch (SessionRateLimitException e) {
+                    throw e;
+                } catch (SessionCreationException | SessionUpdateException | RuntimeException e) {
+                    if (stopped || Thread.currentThread().isInterrupted()) {
+                        throw e;
+                    }
+                    logLifecycleFailure("NetherNet signaling recovery unsuccessful, recreating broadcast session", e);
+                }
+            } else if (reportDisconnect) {
+                if (!rtaHealthy()) {
+                    logger.warn("RTA WebSocket disconnected, recreating broadcast session");
+                } else if (lastRecoveryTargeted && !refreshShowcase) {
+                    logger.warn("Replacement NetherNet signaling disconnected, recreating broadcast session");
+                }
+                reportDisconnect = false;
+            }
+
+            logDisconnectCause();
+            fullRecoveryRequired = true;
+            createSession(refreshShowcase);
+            resetRenewalDeadline();
+            connectionRestored(false);
+            logger.info("Broadcast session restored in " + elapsedSeconds(started) + " seconds");
         } catch (SessionCreationException | SessionUpdateException | RuntimeException e) {
-            logger.error("Failed to re-create session, retrying in " + recoveryDelaySeconds + " seconds", e);
-            scheduleRecoveryRetry();
+            if (stopped) {
+                recovering = false;
+                return;
+            }
+            Duration delay = longerDelay(recoveryDelay(), sessionApiCooldown());
+            if (e instanceof SessionRateLimitException limited) {
+                delay = longerDelay(delay, limited.retryAfter());
+            }
+            logLifecycleFailure("Session recovery failed, retrying in " + retrySeconds(delay) + " seconds (attempt " + (recoveryAttempts + 1) + ")", e);
+            scheduleLifecycle(delay);
         }
     }
 
-    private void scheduleRecoveryRetry() {
-        long attempt = ++recoveryAttempt;
-        recoveryRetry = scheduledThread().schedule(() -> retryRecovery(attempt), recoveryDelaySeconds, TimeUnit.SECONDS);
-        recoveryDelaySeconds = Math.min(recoveryDelaySeconds * 2, MAX_RECOVERY_DELAY_SECONDS);
+    private void connectionRestored(boolean targeted) {
+        healthySince = nanoTime();
+        lastRecoveryTargeted = targeted;
+        recovering = false;
+        fullRecoveryRequired = false;
+        refreshShowcase = false;
+        disconnectCause = null;
     }
 
-    private synchronized void retryRecovery(long attempt) {
-        if (initialized && recoveryRetry != null && attempt == recoveryAttempt) {
-            recoveryRetry = null;
-            recoverSession();
-        }
+    private static Duration longerDelay(Duration first, Duration second) {
+        return first.compareTo(second) >= 0 ? first : second;
     }
 
-    private void connectionRestored() {
-        if (recoveryRetry != null) {
-            recoveryRetry.cancel(false);
-            recoveryRetry = null;
-        }
-        recoveryDelaySeconds = 1;
-        scheduleRtaRenewal(RTA_RENEWAL_INTERVAL);
+    private static long retrySeconds(Duration delay) {
+        return delay.toSeconds() + (delay.getNano() > 0 ? 1 : 0);
     }
 
-    private void scheduleRtaRenewal(Duration delay) {
-        if (rtaWebsocket != null) {
-            cancelRtaRenewal();
-            RtaWebsocketClient websocket = rtaWebsocket;
-            rtaRenewal = scheduledThread().schedule(() -> renewRtaWebsocket(websocket), delay.toSeconds(), TimeUnit.SECONDS);
-        }
+    private static long delayNanos(Duration delay) {
+        // Keep deadlines within the range where subtraction remains safe even if nanoTime wraps.
+        Duration maximum = Duration.ofNanos(Long.MAX_VALUE / 2);
+        return delay.compareTo(maximum) > 0 ? maximum.toNanos() : delay.toNanos();
     }
 
-    private void cancelRtaRenewal() {
-        if (rtaRenewal != null) {
-            rtaRenewal.cancel(false);
-            rtaRenewal = null;
-        }
-    }
-
-    private synchronized void renewRtaWebsocket(RtaWebsocketClient previous) {
-        if (previous != rtaWebsocket || !checkConnection()) {
+    private void logDisconnectCause() {
+        Throwable cause = disconnectCause;
+        disconnectCause = null;
+        if (cause == null || cause instanceof ClosedChannelException) {
             return;
         }
+        if (cause instanceof IOException || cause instanceof ReadTimeoutException) {
+            logger.debug(logger.getStackTrace(cause));
+        } else {
+            logger.error("NetherNet signaling transport failed", cause);
+        }
+    }
 
-        RtaWebsocketClient replacement = null;
+    private String elapsedSeconds(long started) {
+        return String.format(Locale.ROOT, "%.1f", (nanoTime() - started) / 1_000_000_000.0);
+    }
+
+    private void logLifecycleFailure(String message, Exception failure) {
+        if (failure instanceof RuntimeException) {
+            logger.error(message, failure);
+        } else {
+            logger.warn(message + " (" + failure.getMessage() + ")");
+            logger.debug(logger.getStackTrace(failure));
+        }
+    }
+
+    void renewRtaWebsocket() throws SessionCreationException, SessionUpdateException {
+        RtaWebsocketClient previous = rtaWebsocket;
+        RtaWebsocketClient replacement = connectRtaWebsocket();
         try {
-            replacement = connectRtaWebsocket();
+            if (!replacement.isOpen()) {
+                throw new SessionCreationException("Replacement RTA WebSocket closed before publication");
+            }
             updateSessionInternal(Constants.CREATE_SESSION.formatted(getSessionId()), new JoinSessionRequest(sessionInfo, replacement.getConnectionId()));
         } catch (SessionCreationException | SessionUpdateException | RuntimeException e) {
-            if (replacement != null) {
-                replacement.retire();
-            }
-            logger.error("Failed to renew the RTA WebSocket, retrying in one minute", e);
-            scheduleRtaRenewal(RTA_RENEWAL_RETRY);
-            return;
+            replacement.retire();
+            throw e;
         }
 
         sessionInfo.setConnectionId(replacement.getConnectionId());
         rtaWebsocket = replacement;
-        scheduleRtaRenewal(RTA_RENEWAL_INTERVAL);
         logger.debug("Renewed the RTA WebSocket");
         try {
+            ensureRunning();
             onSessionCreated();
         } finally {
             previous.retire();
@@ -549,24 +760,109 @@ public abstract class SessionManagerCore {
         }
     }
 
+    final String sessionAuthorization() throws SessionUpdateException {
+        String authorization;
+        try {
+            BedrockAuthManager cached = authManager.getCachedManager();
+            BedrockAuthManager manager = cached != null ? cached : getAuthManager();
+            authorization = manager.getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader();
+        } catch (Exception e) {
+            checkAuthFailure(e, "Xbox session authentication");
+            throw new SessionUpdateException("Unable to get Xbox session authorization", e);
+        }
+        ensureRunning();
+        return authorization;
+    }
+
+    private void checkAuthFailure(Exception error, String operation) throws SessionRateLimitException {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            } else if (cause instanceof HttpRequestException request) {
+                var response = request.getResponse();
+                String retryAfter = response.getFirstHeader("Retry-After").orElse(null);
+                if (isRateLimited(response.getStatusCode(), retryAfter)) {
+                    SessionRateLimitException limited = new SessionRateLimitException(operation, retryAfter);
+                    recordSessionApiLimit(limited);
+                    throw limited;
+                }
+            }
+        }
+    }
+
+    final void checkSessionApiRateLimit(HttpResponse<?> response, String operation) throws SessionRateLimitException {
+        String retryAfter = response.headers().firstValue("Retry-After").orElse(null);
+        if (isRateLimited(response.statusCode(), retryAfter)) {
+            SessionRateLimitException limited = new SessionRateLimitException(operation, retryAfter);
+            recordSessionApiLimit(limited);
+            throw limited;
+        }
+    }
+
+    private static boolean isRateLimited(int status, String retryAfter) {
+        return status == 429 || (status == 503 && retryAfter != null && !retryAfter.isBlank());
+    }
+
+    private synchronized Duration sessionApiCooldown() {
+        if (!sessionApiLimited) {
+            return Duration.ZERO;
+        }
+        long remaining = sessionApiDeadline - nanoTime();
+        if (remaining <= 0) {
+            sessionApiLimited = false;
+            return Duration.ZERO;
+        }
+        return Duration.ofNanos(remaining);
+    }
+
+    private synchronized void recordSessionApiLimit(SessionRateLimitException limit) {
+        Duration delay = longerDelay(Duration.ofSeconds(2), limit.retryAfter());
+        if (delay.compareTo(sessionApiCooldown()) > 0) {
+            sessionApiDeadline = nanoTime() + delayNanos(delay);
+            sessionApiLimited = true;
+        }
+    }
+
+    final void ensureSessionApiReady() throws SessionUpdateException {
+        ensureRunning();
+        Duration cooldown = sessionApiCooldown();
+        if (!cooldown.isZero()) {
+            throw new SessionRateLimitException("Xbox session API", cooldown);
+        }
+    }
+
+    private void ensureRunning() throws SessionUpdateException {
+        if (stopped || Thread.currentThread().isInterrupted()) {
+            throw new SessionUpdateException("Session lifecycle was cancelled");
+        }
+    }
+
     /**
      * Open and subscribe a new RTA WebSocket before using its connection ID in a session write.
      */
-    private RtaWebsocketClient connectRtaWebsocket() throws SessionCreationException {
-        RtaWebsocketClient websocket = new RtaWebsocketClient(this);
+    RtaWebsocketClient connectRtaWebsocket() throws SessionCreationException, SessionUpdateException {
+        ensureSessionApiReady();
+        RtaWebsocketClient websocket = new RtaWebsocketClient(this, sessionAuthorization());
         try {
             websocket.connect();
             websocket.getConnectionIdFuture().get(Constants.WEBSOCKET_CONNECTION_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             websocket.retire();
-            throw new SessionCreationException("Interrupted while connecting the RTA WebSocket");
+            throw new SessionCreationException("Interrupted while connecting the RTA WebSocket", e);
         } catch (TimeoutException e) {
             websocket.retire();
-            throw new SessionCreationException("Timed out waiting for an RTA connection ID");
-        } catch (ExecutionException | RuntimeException e) {
+            throw new SessionCreationException("Timed out waiting for an RTA connection ID", e);
+        } catch (ExecutionException e) {
             websocket.retire();
-            throw new SessionCreationException("Unable to connect the RTA WebSocket: " + e);
+            if (e.getCause() instanceof SessionRateLimitException limited) {
+                recordSessionApiLimit(limited);
+                throw limited;
+            }
+            throw new SessionCreationException("Unable to connect the RTA WebSocket", e.getCause());
+        } catch (RuntimeException e) {
+            websocket.retire();
+            throw e;
         }
         if (!websocket.isOpen()) {
             websocket.retire();
@@ -583,43 +879,121 @@ public abstract class SessionManagerCore {
         }
     }
 
-    protected void setupNetherNet() {
+    void connectNetherNet(boolean repair) throws SessionCreationException, SessionUpdateException {
+        ensureRunning();
         shutdownNetherNet();
 
-        long netherNetId = this.sessionInfo.getNetherNetId().longValue();
-
-        this.signaling = new HttpRelaySignaling(netherNetId, getMCTokenHeader(), InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort()), storageManager.playerHistory(), allowIpv6, logger);
-
-        this.sessionInfo.setPmsgId(getAuthManager().getMinecraftSession().getCached().getParsedToken().getPayload().reqString("pmid"));
-
+        MinecraftSession minecraftSession;
         try {
-            this.signaling.connect(null).get(Constants.WEBSOCKET_CONNECTION_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
-
-            logger.info("NetherNet signaling started on ID: " + netherNetId);
+            minecraftSession = signalingCredentials();
+        } catch (SessionRateLimitException e) {
+            throw e;
         } catch (Exception e) {
-            logger.error("Failed to start NetherNet signaling", e);
+            checkAuthFailure(e, "Minecraft signaling authentication");
+            throw new SessionCreationException("Unable to get Minecraft signaling authorization", e);
         }
+        long netherNetId = sessionInfo.getNetherNetId().longValue();
+        String pmsgId = minecraftSession.getParsedToken().getPayload().reqString("pmid");
+        if (pmsgId.isBlank()) {
+            throw new SessionCreationException("Minecraft signaling token did not contain a player messaging ID");
+        }
+
+        HttpRelaySignaling replacement = newRelay(netherNetId, minecraftSession.getAuthorizationHeader());
+        try {
+            // The dependency completes connect only after its authenticated TURN RPC succeeds.
+            replacement.connect(null).get(Constants.WEBSOCKET_CONNECTION_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+            ensureRunning();
+            if (repair && !rtaHealthy()) {
+                throw new SessionCreationException("RTA WebSocket closed during signaling recovery");
+            }
+            if (repair && !Objects.equals(sessionInfo.getPmsgId(), pmsgId)) {
+                Connection connection = new Connection(sessionInfo.getNetherNetId(), pmsgId);
+                updateSessionInternal(Constants.CREATE_SESSION.formatted(getSessionId()),
+                    Map.of("properties", Map.of("custom", Map.of("SupportedConnections", List.of(connection)))));
+            }
+            if (!replacement.isActive()) {
+                throw new SessionCreationException("NetherNet signaling closed during setup");
+            }
+            sessionInfo.setPmsgId(pmsgId);
+            signaling = replacement;
+            if (!repair) {
+                logger.info("NetherNet signaling started on ID: " + netherNetId);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SessionCreationException("Interrupted while starting NetherNet signaling", e);
+        } catch (TimeoutException e) {
+            throw new SessionCreationException("Timed out waiting for NetherNet signaling readiness", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            if (cause instanceof WebSocketClientHandshakeException handshake && handshake.response() != null) {
+                var response = handshake.response();
+                String retryAfter = response.headers().get("Retry-After");
+                if (isRateLimited(response.status().code(), retryAfter)) {
+                    throw new SessionRateLimitException("NetherNet WebSocket upgrade", retryAfter);
+                }
+            }
+            throw new SessionCreationException("Unable to start NetherNet signaling", cause);
+        } finally {
+            if (signaling != replacement) {
+                replacement.close();
+            }
+        }
+    }
+
+    MinecraftSession signalingCredentials() throws IOException, SessionRateLimitException {
+        Duration cooldown = sessionApiCooldown();
+        BedrockAuthManager cached = authManager.getCachedManager();
+        if (!cooldown.isZero()) {
+            MinecraftSession token = cached == null ? null : cached.getMinecraftSession().getCached();
+            if (token == null || token.isExpired()) {
+                throw new SessionRateLimitException("Minecraft signaling authentication", cooldown);
+            }
+            return token;
+        }
+        BedrockAuthManager manager = cached != null ? cached : getAuthManager();
+        return manager.getMinecraftSession().getUpToDate();
+    }
+
+    HttpRelaySignaling newRelay(long netherNetId, String authorization) {
+        return new HttpRelaySignaling(netherNetId, authorization,
+            InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort()), storageManager.playerHistory(),
+            allowIpv6, logger, this::onNetherNetClosed);
     }
 
     /**
      * Stop the current session and close the websocket
      */
-    public synchronized void shutdown() {
+    public void shutdown() {
         stopped = true;
-        initialized = false;
-        cancelRtaRenewal();
-        if (recoveryRetry != null) {
-            recoveryRetry.cancel(false);
-            recoveryRetry = null;
+        ScheduledFuture<?> task = lifecycleTask;
+        if (task != null) {
+            task.cancel(true);
         }
-        closeRtaWebsocket();
-        shutdownNetherNet();
+        synchronized (this) {
+            initialized = false;
+            if (lifecycleTask != null) {
+                lifecycleTask.cancel(false);
+                lifecycleTask = null;
+            }
+            recovering = false;
+            disconnectCause = null;
+            try {
+                closeRtaWebsocket();
+            } finally {
+                shutdownNetherNet();
+            }
+        }
     }
 
     private void shutdownNetherNet() {
         if (signaling != null) {
-            signaling.close();
+            HttpRelaySignaling previous = signaling;
             signaling = null;
+            previous.close();
         }
     }
 

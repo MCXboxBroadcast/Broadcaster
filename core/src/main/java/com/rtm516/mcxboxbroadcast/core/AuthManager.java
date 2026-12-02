@@ -21,7 +21,7 @@ public class AuthManager {
     private final StorageManager storageManager;
     private final Logger logger;
 
-    private BedrockAuthManager authManager;
+    private volatile BedrockAuthManager authManager;
     private Runnable onDeviceTokenRefreshCallback;
 
     /**
@@ -175,6 +175,11 @@ public class AuthManager {
             // Try to re-initialize (force login if refresh failed fatally)
             initialise(false);
         }
+        return authManager;
+    }
+
+    // Lifecycle operations refresh only the token they need and handle any rate limit themselves.
+    BedrockAuthManager getCachedManager() {
         return authManager;
     }
 
