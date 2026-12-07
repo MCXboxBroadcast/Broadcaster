@@ -1,8 +1,13 @@
 package com.rtm516.mcxboxbroadcast.core;
 
+import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.models.ws.MessageType;
 import org.java_websocket.client.WebSocketClient;
+import org.java_websocket.drafts.Draft;
 import org.java_websocket.drafts.Draft_6455;
+import org.java_websocket.enums.HandshakeState;
+import org.java_websocket.exceptions.InvalidHandshakeException;
+import org.java_websocket.handshake.ClientHandshake;
 import org.java_websocket.handshake.ServerHandshake;
 
 import java.io.IOException;
@@ -19,7 +24,7 @@ public class RtaWebsocketClient extends WebSocketClient {
     private String connectionId;
     private final Logger logger;
     private final String xuid;
-    private final CompletableFuture<String> connectionIdFuture = new CompletableFuture<>();
+    private final CompletableFuture<String> connectionIdFuture;
     private volatile boolean retired;
 
     /**
@@ -28,8 +33,17 @@ public class RtaWebsocketClient extends WebSocketClient {
      * @param sessionManager The session manager this websocket is for
      */
     public RtaWebsocketClient(SessionManagerCore sessionManager) {
-        super(Constants.RTA_WEBSOCKET, new Draft_6455(), null, (int) Constants.WEBSOCKET_CONNECTION_TIMEOUT.toMillis());
-        addHeader("Authorization", sessionManager.getTokenHeader());
+        this(sessionManager, sessionManager.getTokenHeader());
+    }
+
+    RtaWebsocketClient(SessionManagerCore sessionManager, String authorization) {
+        this(sessionManager, authorization, new CompletableFuture<>());
+    }
+
+    private RtaWebsocketClient(SessionManagerCore sessionManager, String authorization, CompletableFuture<String> connectionIdFuture) {
+        super(Constants.RTA_WEBSOCKET, new RateLimitAwareDraft(connectionIdFuture), null, (int) Constants.WEBSOCKET_CONNECTION_TIMEOUT.toMillis());
+        addHeader("Authorization", authorization);
+        this.connectionIdFuture = connectionIdFuture;
         this.sessionManager = sessionManager;
         this.xuid = sessionManager.getXuid();
         this.logger = sessionManager.logger();
@@ -129,7 +143,7 @@ public class RtaWebsocketClient extends WebSocketClient {
 
                 // Check for a session update
                 if (data.containsKey("ncid")) {
-                    sessionManager.onRtaSessionChanged();
+                    sessionManager.onRtaSessionChanged(this);
                 }
 
                 break;
@@ -164,7 +178,35 @@ public class RtaWebsocketClient extends WebSocketClient {
     @Override
     public void onError(Exception ex) {
         if (!retired) {
-            logger.error("RTA Websocket [" + connectionId + "] error: " + ex.getMessage(), ex);
+            if (ex instanceof IOException) {
+                logger.debug("RTA WebSocket transport error: " + logger.getStackTrace(ex));
+            } else {
+                logger.error("RTA WebSocket error: " + ex.getMessage(), ex);
+            }
+        }
+    }
+
+    private static final class RateLimitAwareDraft extends Draft_6455 {
+        private final CompletableFuture<String> connectionIdFuture;
+
+        private RateLimitAwareDraft(CompletableFuture<String> connectionIdFuture) {
+            this.connectionIdFuture = connectionIdFuture;
+        }
+
+        @Override
+        public Draft copyInstance() {
+            return new RateLimitAwareDraft(connectionIdFuture);
+        }
+
+        @Override
+        public HandshakeState acceptHandshakeAsClient(ClientHandshake request, ServerHandshake response) throws InvalidHandshakeException {
+            int status = response.getHttpStatus();
+            String retryAfter = response.getFieldValue("Retry-After");
+            if (status == 429 || (status == 503 && !retryAfter.isBlank())) {
+                connectionIdFuture.completeExceptionally(new SessionRateLimitException("RTA WebSocket upgrade", retryAfter));
+                return HandshakeState.NOT_MATCHED;
+            }
+            return super.acceptHandshakeAsClient(request, response);
         }
     }
 }
