@@ -1,6 +1,6 @@
 [versions]
-protocol-codec = "3.0.0.Beta15-20261026.210753-2"
-network = "2.0.0.CR6-20261026.130552-16"
+protocol-codec = "3.0.0.Beta15-20261129.211426-8"
+network = "2.0.0.CR6-20261203.181844-28"
 geyser ="2.12.1-SNAPSHOT"
 java-websocket = "1.5.3"
 log4j = "2.20.0"
