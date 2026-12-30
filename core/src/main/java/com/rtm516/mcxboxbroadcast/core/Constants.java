@@ -41,7 +41,7 @@ public class Constants {
     public static final Duration WEBSOCKET_CONNECTION_TIMEOUT = Duration.ofSeconds(10);
 
     // The session template allows 30 members, rotate before that to leave room for joins in progress
-    public static final int ROTATE_MEMBER_COUNT = 28;
+    public static final int ROTATE_MEMBER_COUNT = 25;
 
     // How long to keep the old session open after rotating, so players that are mid-join can finish connecting
     public static final Duration ROTATE_GRACE_PERIOD = Duration.ofSeconds(30);
